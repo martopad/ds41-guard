@@ -100,6 +100,24 @@ class EngineCheck:
             time.sleep(self.interval if self.ok is not None else 5)
 
 
+class RepeatCounter:
+    """How many times the same request fingerprint arrived in the last `window` seconds
+    (0 for a new request). Used as the sampling seed of a client's retry."""
+
+    def __init__(self, window):
+        self.window, self.seen_at, self.lock = window, {}, threading.Lock()
+
+    def seen(self, fp):
+        now = time.time()
+        with self.lock:
+            self.seen_at = {k: [t for t in v if now - t < self.window] for k, v in self.seen_at.items()}
+            self.seen_at = {k: v for k, v in self.seen_at.items() if v}
+            hits = self.seen_at.setdefault(fp, [])
+            n = len(hits)
+            hits.append(now)
+            return n
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "ds41-guard/" + __version__
@@ -198,7 +216,8 @@ class Handler(BaseHTTPRequestHandler):
     def _guarded(self, req):
         srv = self.server
         t0 = time.time()
-        turn = Turn(req, srv.cfg, srv.up, srv.engine)
+        fp = fingerprint(req)
+        turn = Turn(req, srv.cfg, srv.up, srv.engine, retry_index=srv.repeats.seen(fp) if getattr(srv, "repeats", None) else 0)
         stream = bool(req.get("stream"))
         gen = turn.run()
         reasoning, content, calls = [], [], []
@@ -311,14 +330,14 @@ class Handler(BaseHTTPRequestHandler):
                 error = error or "client disconnected"
 
         record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "id": turn.meta["id"],
-                  "version": __version__, "fingerprint": fingerprint(req), "attempts": turn.attempt_log,
+                  "version": __version__, "fingerprint": fp, "attempts": turn.attempt_log,
                   "model": turn.meta["model"], "stream": stream, "thinking": turn.thinking,
                   "effort": turn.effort_label, "budget": turn.budget,
                   "messages": len(req.get("messages") or []), "finish": turn.finish,
                   "interventions": turn.interventions, "receipts": turn.receipts, "usage": turn.usage,
                   "reasoning_chars": sum(map(len, reasoning)), "content_chars": sum(map(len, content)),
                   "tool_calls": len(calls), "wall_s": round(time.time() - t0, 2),
-                  "sampling": sampling_params(turn.req),
+                  "sampling": sampling_params(turn.req), "tool_args_chars": turn.tool_args_chars,
                   "status": status, "error": error, "engine_check": srv.engine.ok}
         try:
             if turn.interventions:
@@ -367,6 +386,7 @@ def main(argv=None):
     srv.up = Upstream(cfg["upstream"], cfg["upstream_timeout_s"])
     srv.log = log_mod.TurnLog(cfg)
     srv.engine = EngineCheck(srv.up, cfg["engine_check_interval_s"])
+    srv.repeats = RepeatCounter(cfg["retry_window_s"])
     threading.Thread(target=srv.engine.loop, daemon=True).start()
     _log(f"ds41-guard {__version__} listening on {cfg['listen_host']}:{cfg['listen_port']} "
          f"-> {cfg['upstream']}")

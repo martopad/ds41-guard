@@ -73,7 +73,7 @@ def _with_thinking_off(req):
 
 
 class Turn:
-    def __init__(self, body, cfg, upstream, engine_ok):
+    def __init__(self, body, cfg, upstream, engine_ok, retry_index=0):
         self.cfg = cfg
         self.up = upstream
         self.engine_ok = engine_ok
@@ -96,6 +96,7 @@ class Turn:
         self.attempt_log = []
         self._first = None
         self._receipt_stream = None
+        self.tool_args_chars = 0     # parsed tool-call argument text delivered this turn
 
         req = copy.deepcopy(body)
         bo = req.pop("thinking_budget", None)
@@ -106,6 +107,13 @@ class Turn:
         dflt = cfg.get("default_sampling") or {}
         if dflt and not sampling_params(req):
             req.update({k: v for k, v in dflt.items() if k in SAMPLING_KEYS})
+        # seed policy (after the default, so a seed never turns sampling off): a sampled
+        # request without a seed gets seed = how often this same request was seen in the
+        # last minutes (0 the first time: reproducible), so a client's retry of a failed
+        # turn draws differently instead of replaying the same tokens
+        temp = req.get("temperature")
+        if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp > 0 and "seed" not in req:
+            req["seed"] = int(retry_index)
         # always ask the engine for usage (logged); the server forwards the usage
         # chunk to the client only if the client asked for it
         req["stream_options"] = dict(req.get("stream_options") or {}, include_usage=True)
@@ -140,13 +148,22 @@ class Turn:
             if self._receipt_stream is self.current:
                 return self._usage(ev)
             self._receipt_stream = self.current
-            self.receipts.append({"call": kind, **{k: st.get(k) for k in (
-                "prefill_ms", "decode_ms", "decode_tokens_per_second", "queue_ms", "mtp_cycles")}})
+            rec = {"call": kind, **{k: st.get(k) for k in (
+                "prefill_ms", "decode_ms", "decode_tokens_per_second", "queue_ms", "mtp_cycles")}}
+            sr = st.get("sampling_receipt")
+            if isinstance(sr, dict):  # draft acceptance (sampling-v1 engines)
+                rec.update({f"draft_{k}": sr.get(k) for k in ("accepted", "rejected", "drafts", "seed")})
+            self.receipts.append(rec)
         self._usage(ev)
 
     def _usage(self, ev):
         if ev.get("usage"):
             self.usage = ev["usage"]
+            if self.receipts and self._receipt_stream is self.current:  # this call's own usage
+                u = ev["usage"]
+                self.receipts[-1]["usage"] = {
+                    "prompt": u.get("prompt_tokens"), "completion": u.get("completion_tokens"),
+                    "cached": (u.get("prompt_tokens_details") or {}).get("cached_tokens")}
 
     @staticmethod
     def _engine_error(ev):
@@ -385,6 +402,7 @@ class Turn:
                 if released < len(held):
                     yield "content", held[released:]
                     released = len(held)
+                self.tool_args_chars += sum(len((c.get("function") or {}).get("arguments") or "") for c in tc)
                 yield "tool_calls", tc
             fr = ch.get("finish_reason")
             if fr:
@@ -491,6 +509,7 @@ class Turn:
         if allow_content and len(content) > released:
             yield "content", content[released:]
         if calls:
+            self.tool_args_chars += sum(len(c["function"]["arguments"]) for c in calls)
             yield "tool_calls", [dict(c, index=i) for i, c in enumerate(calls)]
         # like the engine's chat path: only a natural stop becomes tool_calls
         if calls and finish in (None, "stop"):

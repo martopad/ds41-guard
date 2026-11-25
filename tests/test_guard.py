@@ -760,5 +760,40 @@ class TestReceipts(unittest.TestCase):
         self.assertEqual(t.usage["completion_tokens"], 2)
 
 
+class TestSeedAndFields(unittest.TestCase):
+    def test_seed_is_the_retry_index_for_sampled_requests(self):
+        cfg = json.loads(json.dumps(CFG))
+        cfg["default_sampling"] = {"temperature": 1.0, "top_p": 1.0}
+        for idx in (0, 2):
+            up = FakeUpstream([[chat_ev({"content": "ok"}), chat_ev(finish="stop")]])
+            t = policy.Turn(BODY, cfg, up, lambda: True, retry_index=idx)
+            list(t.run())
+            sent = up.calls[0][1]
+            self.assertEqual((sent["temperature"], sent["seed"]), (1.0, idx))
+        # greedy requests get no seed; a client seed is kept
+        t, ev, up = run(BODY, [[chat_ev({"content": "ok"}), chat_ev(finish="stop")]])
+        self.assertNotIn("seed", up.calls[0][1])
+        up = FakeUpstream([[chat_ev({"content": "ok"}), chat_ev(finish="stop")]])
+        list(policy.Turn(dict(BODY, temperature=0.7, seed=42), cfg, up, lambda: True, retry_index=3).run())
+        self.assertEqual(up.calls[0][1]["seed"], 42)
+
+    def test_repeat_counter(self):
+        from ds41_guard.server import RepeatCounter
+        rc = RepeatCounter(600)
+        self.assertEqual([rc.seen("a"), rc.seen("a"), rc.seen("b"), rc.seen("a")], [0, 1, 0, 2])
+        rc.window = 0
+        self.assertEqual(rc.seen("a"), 0)
+
+    def test_receipt_carries_draft_acceptance_and_call_usage(self):
+        st = {"prefill_ms": 5.0, "decode_ms": 9.0, "decode_tokens_per_second": 50.0,
+              "sampling_receipt": {"accepted": 15, "rejected": 7, "drafts": 0, "seed": 0}}
+        t, ev, up = run(BODY, [[chat_ev({"tool_calls": [TOOL_CALL]}), dict(chat_ev(finish="tool_calls"), strix=st),
+                                dict(usage_ev(100, 20, cached=60), strix=st)]])
+        r = t.receipts[0]
+        self.assertEqual((r["draft_accepted"], r["draft_rejected"]), (15, 7))
+        self.assertEqual(r["usage"], {"prompt": 100, "completion": 20, "cached": 60})
+        self.assertEqual(t.tool_args_chars, len(TOOL_CALL["function"]["arguments"]))
+
+
 if __name__ == "__main__":
     unittest.main()

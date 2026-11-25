@@ -62,6 +62,8 @@ DEFAULTS = {
     # sampling for requests that set none (e.g. {"temperature": 1.0, "top_p": 1.0},
     # DeepSeek's recommendation); empty = greedy, as the engine does by default
     "default_sampling": {},
+    # a sampled request seen again within this window (a client retry) gets seed = repeat count
+    "retry_window_s": 600,
     # Engine self check: /tokenize must agree with chat prompt_tokens (needed for
     # the token-ID continuations); re-run when /v1/models capabilities_id changes
     "engine_check_interval_s": 30,
