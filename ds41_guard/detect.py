@@ -201,6 +201,13 @@ def repeated_tool_turns(messages, cfg):
     i = 0
     while i < len(messages):
         m = messages[i]
+        if m.get("role") == "user" or (m.get("role") == "assistant" and not m.get("tool_calls")):
+            # a new user message (incl. opencode's synthetic ones) or a text answer ends
+            # the run: repeats before it are not this turn's loop (seen 2026-11-24 17:35Z,
+            # the note re-fired after the model had answered and opencode continued)
+            turns = []
+            i += 1
+            continue
         if m.get("role") == "assistant" and m.get("tool_calls"):
             by_id, in_order = {}, []
             j = i + 1

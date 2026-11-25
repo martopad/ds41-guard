@@ -71,12 +71,25 @@ port per model that uses the macro.
    that ends without a finish. Under greedy decoding, a dropped stream or an
    HTTP error would make the client retry the same request and repeat the same
    failure. Errors before the engine accepts the request are forwarded as-is.
+   - An engine-side read error (connection reset, timeout, broken chunking) counts
+     as an engine error, not a client disconnect. Before 0.4.0 the client stream
+     was left without a finish, and opencode retries those.
+   - A retry inside a turn (the thinking-off re-ask, the nudge) gets only the
+     tokens left of the client's limit, counted over all attempts.
+   - An unfinished or malformed calls block in a continuation is dropped
+     (`tools/dropped_block`), never shown as raw markup; the finish stays
+     `length`.
+   - While a continuation holds text back, the guard sends its own SSE keepalive
+     every 10 s (`guard_keepalive_s`), so a client that hung up is noticed.
 4. **Annotation.** Every response carries a `ds41_guard` field listing its
    interventions, and the engine's full `strix` receipt. After a continuation,
    `usage` reports the client's prompt and everything generated.
 5. **Logs** go to `~/ds41-guard/logs`:
    - `turns-YYYYMMDD.jsonl`: per-turn metadata, including prefill and decode
-     receipts.
+     receipts, the guard `version`, a request `fingerprint` (the same fingerprint
+     twice = a client retry), and `attempts[]`. That is one entry per engine call,
+     with wall, `ttft_s` (≈ queue + prefill), chars and estimated tokens, so cut
+     attempts are timed too.
    - `captures/`: gzip request and response for every turn with an
      intervention. Retention is 14 days or 2 GB.
 
@@ -93,7 +106,9 @@ knobs:
 | `content_modal_count` / `content_short_run` | 8 / 16 (the run must also be < 50% unique) | Mode A thresholds; a hit must repeat on two consecutive checks |
 | `backstop_ratio` / `backstop_window_chars` | 0.08 / 4000 | Shape-independent loop backstop |
 | `reasoning_loop_unique_ratio` | 0.5 over 40 prose lines | Mode B early trigger |
-| `repeat_threshold` | 3 consecutive identical tool turns | Mode C |
+| `repeat_threshold` | 3 consecutive identical tool turns | Mode C. A run ends at a user message or a text answer |
+| `repeat_escalate_after` | 2 | After that many more repeats past the note, the turn runs with `tool_choice: "none"` and a final-answer note |
+| `guard_keepalive_s` | 10 | Guard-side keepalive while a continuation holds text |
 | `default_max_tokens` | 1024 | The engine's own default when a request sets no limit |
 
 ## Tests
@@ -123,6 +138,11 @@ fixtures and skip when they are absent. Live checks against the engine are in
   quote.
 - The related engine bug where a visible answer QUOTES the calls marker cannot be
   fixed here. In streaming mode the rest of that answer never reaches the guard.
+  This includes leaked thinking that quotes it: the engine's splitter matches
+  `<｜DSML｜ calls>` anywhere in content, so even 0.3.x's leak recovery sees
+  nothing after it (2026-11-24 19:04Z, ~28K tokens). The same applies to an
+  oversized tool block in the chat path: the engine streams nothing in its tool
+  phase. A silence watchdog is being evaluated.
 
 - The budget is estimated at 3.5 chars per token, measured on English
   reasoning. CJK reasoning gets roughly 3× the intended budget.

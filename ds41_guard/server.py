@@ -1,5 +1,6 @@
 """HTTP front end: guards /v1/chat/completions, passes everything else through."""
 import argparse
+import hashlib
 import json
 import sys
 import threading
@@ -15,6 +16,17 @@ HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "te", 
 
 ERROR_MESSAGE = ("[ds41-guard] The engine ended this turn with an error ({detail}). "
                  "Continue from the last completed step.")
+
+
+def fingerprint(req):
+    """Identifies a repeated request (a client retrying the same turn): the model, the
+    thinking settings and the last messages. Same fingerprint twice = a retry."""
+    keys = {k: req.get(k) for k in ("model", "chat_template_kwargs", "enable_thinking", "reasoning_effort",
+                                     "tool_choice")}
+    keys["tail"] = (req.get("messages") or [])[-6:]
+    keys["n"] = len(req.get("messages") or [])
+    data = json.dumps(keys, sort_keys=True, ensure_ascii=False, default=str).encode()
+    return hashlib.sha1(data).hexdigest()[:16]
 
 
 def _log(msg):
@@ -299,6 +311,7 @@ class Handler(BaseHTTPRequestHandler):
                 error = error or "client disconnected"
 
         record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "id": turn.meta["id"],
+                  "version": __version__, "fingerprint": fingerprint(req), "attempts": turn.attempt_log,
                   "model": turn.meta["model"], "stream": stream, "thinking": turn.thinking,
                   "effort": turn.effort_label, "budget": turn.budget,
                   "messages": len(req.get("messages") or []), "finish": turn.finish,

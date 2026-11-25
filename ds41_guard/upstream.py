@@ -83,7 +83,17 @@ class SSEStream:
     def __iter__(self):
         try:
             while not self.closed:
-                line = self.resp.readline()
+                try:
+                    line = self.resp.readline()
+                except (OSError, http.client.HTTPException) as e:
+                    # a reset, timeout or broken chunking on the ENGINE side. Raised as an
+                    # engine error so the turn ends cleanly; left as ConnectionResetError
+                    # it would be mistaken for the client hanging up, the client's stream
+                    # would end with no finish, and opencode would retry the whole turn.
+                    if self.closed:
+                        return
+                    raise UpstreamError(502, json.dumps(
+                        {"message": f"engine stream read failed: {e!r}"}).encode()) from e
                 if not line:
                     return
                 line = line.decode("utf-8", "replace").rstrip("\r\n")

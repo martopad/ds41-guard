@@ -653,5 +653,77 @@ class TestPolicy(unittest.TestCase):
         self.assertIn("in a row", up.calls[0][1]["messages"][-1]["content"])
 
 
+class TestReview0251125(unittest.TestCase):
+    """Fixes from the 2026-11-25 test-plan review (guard 0.4.0)."""
+    CALL = [("shell", {"command": "ls"})]
+
+    def _repeats(self, n):
+        msgs = [{"role": "user", "content": "go"}]
+        for i in range(n):
+            msgs += tool_turn(i, self.CALL, ["same"])
+        return msgs
+
+    def test_mode_c_run_ends_at_answer_or_user_message(self):
+        msgs = self._repeats(3)
+        self.assertIsNotNone(detect.repeated_tool_turns(msgs, CFG))
+        after_answer = msgs + [{"role": "assistant", "content": "Done: the listing is unchanged."}]
+        self.assertIsNone(detect.repeated_tool_turns(after_answer, CFG))
+        after_user = msgs + [{"role": "user", "content": "Your last response hit the output token limit."}]
+        self.assertIsNone(detect.repeated_tool_turns(after_user, CFG))
+        # a new run after the user message counts on its own
+        again = after_user + tool_turn(9, self.CALL, ["same"])
+        self.assertIsNone(detect.repeated_tool_turns(again, CFG))
+
+    def test_mode_c_escalates_to_no_tools(self):
+        t, ev, up = run(dict(BODY, messages=self._repeats(4)), [[chat_ev({"content": "ok"}), chat_ev(finish="stop")]])
+        self.assertEqual(t.interventions[0].get("action"), None)  # 4 repeats: still the note
+        self.assertNotIn("tool_choice", up.calls[0][1])
+        t, ev, up = run(dict(BODY, messages=self._repeats(5)), [[chat_ev({"content": "ok"}), chat_ev(finish="stop")]])
+        self.assertEqual(t.interventions[0]["action"], "no_tools")
+        sent = up.calls[0][1]
+        self.assertEqual(sent["tool_choice"], "none")
+        self.assertIn("disabled for this turn", sent["messages"][-1]["content"])
+
+    def test_nothink_retry_gets_only_the_remaining_tokens(self):
+        t, ev, up = run(THINK_LOW, [chars(SPIRAL, "reasoning_content", 40) + [chat_ev(finish="length")],
+                                    [chat_ev({"content": "Answer."}), chat_ev(finish="stop")]], engine=False)
+        retry = up.calls[1][1]
+        spent = sum(len(v) for k, v in ev if k == "reasoning")
+        self.assertNotIn("max_tokens", retry)
+        self.assertAlmostEqual(retry["max_completion_tokens"], 32768 - spent / 3.5, delta=20)
+
+    def test_nudge_retry_gets_only_the_remaining_tokens(self):
+        t, ev, up = run(BODY, [LOOP, [chat_ev({"tool_calls": [TOOL_CALL]}), chat_ev(finish="tool_calls")]])
+        self.assertLess(up.calls[1][1]["max_completion_tokens"], 32768)
+
+    def test_cut_calls_block_in_continuation_is_dropped_not_shown(self):
+        half = DSML_CALL[: len(DSML_CALL) // 2]
+        t, ev, up = run(THINK_LOW, [chars(SPIRAL, "reasoning_content", 40) + [chat_ev(finish="length")],
+                                    [comp_ev("Writing the report now."), comp_ev(half), comp_ev(finish="length")]])
+        content = "".join(v for k, v in ev if k == "content")
+        self.assertEqual(content, "Writing the report now.")
+        self.assertNotIn(DSML, content)
+        self.assertIn("dropped_block", actions(t))
+        self.assertEqual(ev[-1], ("finish", "length"))
+
+    def test_attempt_log_has_timing_per_call(self):
+        t, ev, up = run(THINK_LOW, [chars(SPIRAL, "reasoning_content", 40) + [chat_ev(finish="length")],
+                                    [comp_ev("Verdict."), comp_ev(finish="stop")]])
+        self.assertEqual([(a["call"], a["outcome"]) for a in t.attempt_log],
+                         [("chat", "budget"), ("completions", "done")])
+        for a in t.attempt_log:
+            self.assertIsNotNone(a["ttft_s"])
+            self.assertGreater(a["est_tokens"], 0)
+
+    def test_guard_keepalive_while_holding_a_calls_block(self):
+        cfg = json.loads(json.dumps(CFG))
+        cfg["guard_keepalive_s"] = 1e-9
+        t, ev, up = run(THINK_LOW, [chars(SPIRAL, "reasoning_content", 40) + [chat_ev(finish="length")],
+                                    [comp_ev("Ok."), comp_ev(DSML_CALL[:30]), comp_ev(DSML_CALL[30:]),
+                                     comp_ev(finish="stop")]], cfg=cfg)
+        self.assertIn(("comment", ": keepalive"), ev)
+        self.assertEqual(ev[-1], ("finish", "tool_calls"))
+
+
 if __name__ == "__main__":
     unittest.main()

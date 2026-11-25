@@ -7,6 +7,8 @@ request-body handling, passthrough, the engine self check, logging and config.
 """
 import http.client
 import json
+import socket
+import struct
 import os
 import sys
 import tempfile
@@ -45,6 +47,17 @@ class FakeEngine(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if script[0] == "rst":  # stream some events, then reset the connection
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for ev in script[1]:
+                self.wfile.write(("data: " + json.dumps(ev) + "\n\n").encode())
+            self.wfile.flush()
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.connection.close()
+            self.close_connection = True
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")
@@ -62,6 +75,12 @@ class FakeEngine(BaseHTTPRequestHandler):
         self.close_connection = True
 
     do_GET = do_POST = _reply
+
+    def finish(self):
+        try:
+            super().finish()
+        except OSError:
+            pass  # the "rst" script closed the socket itself
 
 
 def chat(delta=None, finish=None, **extra):
@@ -214,6 +233,20 @@ class TestStreaming(ServerCase):
         while time.time() < deadline and not self.engine.disconnects:
             time.sleep(0.05)
         self.assertEqual(self.engine.disconnects, 1)  # the guard closed its upstream socket
+
+    def test_engine_reset_mid_stream_ends_cleanly(self):
+        # review 2026-11-25 I2: an engine RST was taken for a client disconnect, so the
+        # client got a truncated stream (opencode retries those up to 10 times)
+        self.engine.script = [("rst", [chat({"content": "partial\n"})])]
+        ev = self.sse(self.post(BODY)[1])
+        self.assertEqual(ev[-1], "[DONE]")
+        self.assertEqual(ev[-2]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(ev[-2]["ds41_guard"]["interventions"][0]["mode"], "error")
+        rec = self.turns()[-1]
+        self.assertNotEqual(rec["error"], "client disconnected")
+        self.assertEqual(rec["version"], server.__version__)
+        self.assertEqual(len(rec["fingerprint"]), 16)
+        self.assertEqual(rec["attempts"][0]["outcome"], "error")
 
     def test_http_error_before_start_is_forwarded(self):
         self.engine.script = [("json", 400, {"error": {"message": "messages must be a non-empty array"}})]

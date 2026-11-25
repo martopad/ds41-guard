@@ -55,6 +55,10 @@ DEFAULTS = {
     # Mode C: repeated identical tool turns in the incoming history
     "repeat_window_turns": 8,
     "repeat_threshold": 3,
+    # after this many more identical repeats (notes already sent), answer without tools
+    "repeat_escalate_after": 2,
+    # guard-side SSE keepalive while it holds text back in a completions continuation
+    "guard_keepalive_s": 10,
     # Engine self check: /tokenize must agree with chat prompt_tokens (needed for
     # the token-ID continuations); re-run when /v1/models capabilities_id changes
     "engine_check_interval_s": 30,

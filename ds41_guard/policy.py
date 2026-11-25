@@ -27,6 +27,10 @@ MODE_C_NOTE = ("Note from the serving layer: your last {n} tool-call turns in a 
                "identical ({tools}) and returned identical results. Repeating them will not "
                "give new information. Use the results you already have: either take a "
                "different action or give your final answer now.")
+MODE_C_FINAL = ("Note from the serving layer: your last {n} tool-call turns in a row were "
+                "identical ({tools}) and returned identical results, even after an earlier note. "
+                "Tool calls are disabled for this turn. Give your final answer now from the "
+                "results you already have, and say what is still unresolved.")
 
 
 def _release_point(text, released, limit, lag):
@@ -76,6 +80,13 @@ class Turn:
         # set once the engine has accepted the request: from then on any failure ends
         # the turn cleanly (a client retry of the same request would just repeat it)
         self.upstream_started = False
+        # everything the engine generated for this turn, over all attempts (chars); a
+        # retry may only use what is left of the client's max tokens
+        self.spent_chars = 0
+        # one record per engine call (wall, time to first token, generated chars), so a
+        # cut attempt that never got its engine receipt still shows prefill vs decode
+        self.attempt_log = []
+        self._first = None
 
         req = copy.deepcopy(body)
         bo = req.pop("thinking_budget", None)
@@ -134,8 +145,38 @@ class Turn:
                 return v
         return self.cfg["default_max_tokens"]
 
-    def _remaining_tokens(self, used_text):
-        return max(self.cfg["min_continuation_tokens"], int(self._max_tokens() - self._est_tokens(used_text)))
+    def _remaining_tokens(self):
+        return max(self.cfg["min_continuation_tokens"], int(self._max_tokens() - self.spent_chars / self.cfg["chars_per_token"]))
+
+    def _with_limit(self, req):
+        """A retry of this turn gets only the tokens the earlier attempts left (review
+        2026-11-25 I5: the nothink re-ask kept the client's full 32,768)."""
+        out = dict(req)
+        out["max_completion_tokens"] = self._remaining_tokens()
+        out.pop("max_tokens", None)
+        return out
+
+    def _seen(self):
+        if self._first is None:
+            self._first = time.monotonic()
+
+    def _timed(self, call, gen):
+        rec = {"call": call, "outcome": "aborted"}
+        t0, s0 = time.monotonic(), self.spent_chars
+        self._first = None
+        try:
+            res = yield from gen
+            rec["outcome"] = res[0] if isinstance(res, tuple) else res
+            return res
+        except UpstreamError:
+            rec["outcome"] = "error"
+            raise
+        finally:
+            rec["wall_s"] = round(time.monotonic() - t0, 2)
+            rec["ttft_s"] = round(self._first - t0, 2) if self._first else None
+            rec["chars"] = self.spent_chars - s0
+            rec["est_tokens"] = round(rec["chars"] / self.cfg["chars_per_token"])
+            self.attempt_log.append(rec)
 
     # ---------- main ----------
     def run(self):
@@ -148,8 +189,17 @@ class Turn:
         rep = detect.repeated_tool_turns(self.req.get("messages") or [], self.cfg)
         if rep:
             n, tools = rep
-            self.req = _with_system(self.req, MODE_C_NOTE.format(n=n, tools=", ".join(t for t in tools if t)))
-            self.interventions.append({"mode": "C", "repeats": n, "tools": tools})
+            names = ", ".join(t for t in tools if t)
+            if self.has_tools and n >= self.cfg["repeat_threshold"] + self.cfg["repeat_escalate_after"]:
+                # the note was already sent on the earlier repeats and did not help: this
+                # turn answers without tools (bounded: the next turn starts a new run)
+                self.req = _with_system(self.req, MODE_C_FINAL.format(n=n, tools=names))
+                self.req["tool_choice"] = "none"
+                self.has_tools = False
+                self.interventions.append({"mode": "C", "repeats": n, "tools": tools, "action": "no_tools"})
+            else:
+                self.req = _with_system(self.req, MODE_C_NOTE.format(n=n, tools=names))
+                self.interventions.append({"mode": "C", "repeats": n, "tools": tools})
         if self.thinking:
             cap_chars = self._budget_for(self.req) * self.cfg["chars_per_token"]
             streak = detect.reasoning_streak(self.req.get("messages") or [], cap_chars, self.cfg)
@@ -159,7 +209,7 @@ class Turn:
 
         req = self.req
         while True:
-            outcome, reasoning, held = yield from self._chat_attempt(req)
+            outcome, reasoning, held = yield from self._timed("chat", self._chat_attempt(req))
             if outcome == "done":
                 return
             if outcome in ("budget", "circular", "leak_open"):
@@ -176,7 +226,7 @@ class Turn:
             if self.attempts == 1 and self.cfg["max_retries"] >= 1:
                 self.interventions.append({"mode": "A", "action": "nudge", "discarded_chars": len(held)})
                 nudge = self.cfg["nudge_text"] if self.has_tools else self.cfg["nudge_text_no_tools"]
-                req = _with_system(req, nudge)
+                req = self._with_limit(_with_system(req, nudge))
                 continue
             if self.attempts == 2 and self.cfg["max_retries"] >= 2 and self.has_tools and self.engine_ok():
                 self.interventions.append({"mode": "A", "action": "forced_dsml"})
@@ -232,13 +282,16 @@ class Turn:
             ch = choices[0]
             delta = ch.get("delta") or {}
             r = delta.get("reasoning_content")
+            c = delta.get("content")
+            if r or c:
+                self.spent_chars += len(r or "") + len(c or "")
+                self._seen()
             if r:
                 yield "reasoning", r
                 cut = add_r(r)
                 if cut:
                     self._close()
                     return cut, st["reasoning"], held[released:]
-            c = delta.get("content")
             if c and st["reasoning"] and leak is not False:
                 # at (or inside) leaked thinking: decide, then route to reasoning
                 pend += c
@@ -348,12 +401,16 @@ class Turn:
         text, released, fed = prefix, 0, 0
         lag = cfg["content_holdback_chars"]
         finish = None
+        # the engine streams raw text here, so it sends no keepalives while the guard
+        # holds a calls block back: send our own, which also detects a client that hung up
+        ka, last = cfg["guard_keepalive_s"], time.monotonic()
         self.current = self.up.stream("/v1/completions", {
             "model": self.req.get("model"), "prompt": prompt_ids, "max_tokens": max_tokens,
             "stream": True, "stream_options": {"include_usage": True}})
         for kind, ev in self.current:
             if kind == "comment":
                 yield "comment", ev
+                last = time.monotonic()
                 continue
             err = self._engine_error(ev)
             if err:
@@ -366,6 +423,8 @@ class Turn:
             t = choices[0].get("text") or ""
             if t:
                 text += t
+                self.spent_chars += len(t)
+                self._seen()
                 # the backstop sees everything, DSML parameter values included
                 if back.feed(t):
                     self._close()
@@ -380,6 +439,10 @@ class Turn:
                 if cut > released:
                     yield "content", text[released:cut]
                     released = cut
+                    last = time.monotonic()
+            if ka and time.monotonic() - last >= ka:
+                yield "comment", ": keepalive"
+                last = time.monotonic()
             if choices[0].get("finish_reason"):
                 finish = choices[0]["finish_reason"]
                 for kind2, ev2 in self.current:  # trailing usage chunk
@@ -391,6 +454,15 @@ class Turn:
             raise UpstreamError(502, b'{"message": "engine stream ended without a finish chunk"}')
         self._close()
         content, calls, ok = dsml.parse(text)
+        if not ok:
+            # an unfinished (cut by max tokens) or malformed calls block: never show its
+            # raw markup as text. It would reach the next prompt as real DSML tokens
+            # (the engine parses special-token text in messages)
+            at = text.find(dsml.CALLS_START)
+            if allow_content:  # (a forced call that fails is reported by its caller)
+                self.interventions.append({"mode": "tools", "action": "dropped_block",
+                                           "chars": len(text) - at, "finish": finish})
+            content = text[:at]
         if allow_content and len(content) > released:
             yield "content", content[released:]
         if calls:
@@ -419,7 +491,8 @@ class Turn:
         ids, chat_len = self._continuation_ids(req, reasoning, "\n\n" + END_THINK)
         if ids is not None:
             self.interventions[-1]["path"] = "continuation"
-            outcome, text, finish, held = yield from self._completions(ids, self._remaining_tokens(reasoning))
+            outcome, text, finish, held = yield from self._timed(
+                "completions", self._completions(ids, self._remaining_tokens()))
             # report the client's prompt and everything generated, not the continuation's prompt
             if self.usage:
                 u = dict(self.usage)
@@ -439,8 +512,8 @@ class Turn:
         # tokens unavailable, or the reasoning quotes special-token text: re-ask
         # with thinking off (the budget still applies if the engine thinks anyway)
         self.interventions[-1]["path"] = "nothink"
-        nreq = _with_thinking_off(req)
-        outcome, r2, held = yield from self._chat_attempt(nreq)
+        nreq = self._with_limit(_with_thinking_off(req))
+        outcome, r2, held = yield from self._timed("chat", self._chat_attempt(nreq))
         if outcome == "done":
             return "done", nreq, r2, ""
         return "loop", nreq, r2, held
@@ -454,9 +527,8 @@ class Turn:
         ids, _ = self._continuation_ids(req, reasoning or "", close + CALLS_OPEN + "\n")
         if ids is None:
             return False
-        outcome, text, finish, _ = yield from self._completions(
-            ids, self._remaining_tokens(reasoning or ""), prefix=dsml.CALLS_START + ">\n",
-            allow_content=False)
+        outcome, text, finish, _ = yield from self._timed("completions", self._completions(
+            ids, self._remaining_tokens(), prefix=dsml.CALLS_START + ">\n", allow_content=False))
         if outcome != "done" or finish != "tool_calls":
             return False
         self.finish = "tool_calls"
