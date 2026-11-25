@@ -750,5 +750,15 @@ class TestSampling(unittest.TestCase):
         self.assertFalse(any(k in up.calls[1][1] for k in policy.SAMPLING_KEYS))
 
 
+class TestReceipts(unittest.TestCase):
+    def test_one_receipt_per_engine_call(self):
+        st = {"prefill_ms": 5.0, "decode_ms": 9.0, "decode_tokens_per_second": 50.0}
+        fin = dict(chat_ev(finish="stop"), strix=st)
+        use = dict(usage_ev(10, 2), strix=st)
+        t, ev, up = run(BODY, [[chat_ev({"content": "ok"}), fin, use]])
+        self.assertEqual(len(t.receipts), 1)
+        self.assertEqual(t.usage["completion_tokens"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

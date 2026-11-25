@@ -95,6 +95,7 @@ class Turn:
         # cut attempt that never got its engine receipt still shows prefill vs decode
         self.attempt_log = []
         self._first = None
+        self._receipt_stream = None
 
         req = copy.deepcopy(body)
         bo = req.pop("thinking_budget", None)
@@ -134,8 +135,16 @@ class Turn:
         st = ev.get("strix")
         if isinstance(st, dict) and st.get("prefill_ms") is not None:
             self.strix = st
+            # the engine repeats its receipt in the finish chunk and the usage chunk:
+            # record one per engine call, or the summed timings come out doubled
+            if self._receipt_stream is self.current:
+                return self._usage(ev)
+            self._receipt_stream = self.current
             self.receipts.append({"call": kind, **{k: st.get(k) for k in (
                 "prefill_ms", "decode_ms", "decode_tokens_per_second", "queue_ms", "mtp_cycles")}})
+        self._usage(ev)
+
+    def _usage(self, ev):
         if ev.get("usage"):
             self.usage = ev["usage"]
 
