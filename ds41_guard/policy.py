@@ -50,6 +50,14 @@ def _release_point(text, released, limit, lag):
     return released
 
 
+SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed")
+
+
+def sampling_params(req):
+    """The request's sampling settings (the engine samples since pin db589bf6)."""
+    return {k: req[k] for k in SAMPLING_KEYS if req.get(k) is not None}
+
+
 def _with_system(req, text):
     out = copy.deepcopy(req)
     out["messages"] = list(out.get("messages") or []) + [{"role": "system", "content": text}]
@@ -92,6 +100,11 @@ class Turn:
         bo = req.pop("thinking_budget", None)
         self.budget_override = bo if isinstance(bo, int) and not isinstance(bo, bool) and bo > 0 else None
         req["stream"] = True
+        # guard-side sampling default (config default_sampling, off when empty): fills a
+        # request that sets none of the sampling keys; explicit client settings win
+        dflt = cfg.get("default_sampling") or {}
+        if dflt and not sampling_params(req):
+            req.update({k: v for k, v in dflt.items() if k in SAMPLING_KEYS})
         # always ask the engine for usage (logged); the server forwards the usage
         # chunk to the client only if the client asked for it
         req["stream_options"] = dict(req.get("stream_options") or {}, include_usage=True)
@@ -404,9 +417,12 @@ class Turn:
         # the engine streams raw text here, so it sends no keepalives while the guard
         # holds a calls block back: send our own, which also detects a client that hung up
         ka, last = cfg["guard_keepalive_s"], time.monotonic()
-        self.current = self.up.stream("/v1/completions", {
-            "model": self.req.get("model"), "prompt": prompt_ids, "max_tokens": max_tokens,
-            "stream": True, "stream_options": {"include_usage": True}})
+        body = {"model": self.req.get("model"), "prompt": prompt_ids, "max_tokens": max_tokens,
+                "stream": True, "stream_options": {"include_usage": True}}
+        # a continuation samples like the request it continues (greedy when the
+        # request set no temperature, as before)
+        body.update(sampling_params(self.req))
+        self.current = self.up.stream("/v1/completions", body)
         for kind, ev in self.current:
             if kind == "comment":
                 yield "comment", ev

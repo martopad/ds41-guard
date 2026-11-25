@@ -725,5 +725,30 @@ class TestReview0251125(unittest.TestCase):
         self.assertEqual(ev[-1], ("finish", "tool_calls"))
 
 
+class TestSampling(unittest.TestCase):
+    def test_continuation_samples_like_the_request(self):
+        body = dict(THINK_LOW, temperature=1.0, top_p=1.0, seed=7)
+        t, ev, up = run(body, [chars(SPIRAL, "reasoning_content", 40) + [chat_ev(finish="length")],
+                               [comp_ev("Verdict."), comp_ev(finish="stop")]])
+        comp = up.calls[1][1]
+        self.assertEqual((comp["temperature"], comp["top_p"], comp["seed"]), (1.0, 1.0, 7))
+        self.assertEqual(up.calls[0][1]["temperature"], 1.0)  # the chat request is forwarded unchanged
+
+    def test_default_sampling_fills_only_requests_without_settings(self):
+        cfg = json.loads(json.dumps(CFG))
+        cfg["default_sampling"] = {"temperature": 1.0, "top_p": 1.0}
+        t, ev, up = run(BODY, [[chat_ev({"content": "ok"}), chat_ev(finish="stop")]], cfg=cfg)
+        self.assertEqual((up.calls[0][1]["temperature"], up.calls[0][1]["top_p"]), (1.0, 1.0))
+        explicit = dict(BODY, temperature=0)  # an explicit greedy request stays greedy
+        t, ev, up = run(explicit, [[chat_ev({"content": "ok"}), chat_ev(finish="stop")]], cfg=cfg)
+        self.assertEqual(up.calls[0][1]["temperature"], 0)
+        self.assertNotIn("top_p", up.calls[0][1])
+
+    def test_greedy_request_continues_greedy(self):
+        t, ev, up = run(THINK_LOW, [chars(SPIRAL, "reasoning_content", 40) + [chat_ev(finish="length")],
+                                    [comp_ev("Verdict."), comp_ev(finish="stop")]])
+        self.assertFalse(any(k in up.calls[1][1] for k in policy.SAMPLING_KEYS))
+
+
 if __name__ == "__main__":
     unittest.main()

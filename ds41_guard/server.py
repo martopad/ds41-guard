@@ -8,7 +8,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, config as config_mod, log as log_mod
-from .policy import Turn
+from .policy import Turn, sampling_params
 from .upstream import Upstream, UpstreamError
 
 HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "te", "trailer",
@@ -318,6 +318,7 @@ class Handler(BaseHTTPRequestHandler):
                   "interventions": turn.interventions, "receipts": turn.receipts, "usage": turn.usage,
                   "reasoning_chars": sum(map(len, reasoning)), "content_chars": sum(map(len, content)),
                   "tool_calls": len(calls), "wall_s": round(time.time() - t0, 2),
+                  "sampling": sampling_params(turn.req),
                   "status": status, "error": error, "engine_check": srv.engine.ok}
         try:
             if turn.interventions:
