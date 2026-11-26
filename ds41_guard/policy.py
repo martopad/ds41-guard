@@ -23,6 +23,9 @@ from .upstream import UpstreamError
 
 R3_MESSAGE = ("[ds41-guard] Generation stopped: the model kept repeating itself and "
               "did not recover after retries. Continue from the last completed step.")
+R3_EMPTY = ("[ds41-guard] The model ended this turn without an answer or a tool call, "
+            "even after retries. Continue from the last completed step.")
+CUT_TRANSITIONS = ("off", "no_tools", "always")
 MODE_C_NOTE = ("Note from the serving layer: your last {n} tool-call turns in a row were "
                "identical ({tools}) and returned identical results. Repeating them will not "
                "give new information. Use the results you already have: either take a "
@@ -101,6 +104,8 @@ class Turn:
         req = copy.deepcopy(body)
         bo = req.pop("thinking_budget", None)
         self.budget_override = bo if isinstance(bo, int) and not isinstance(bo, bool) and bo > 0 else None
+        ct = req.pop("cut_transition", None)
+        self.cut_transition = ct if ct in CUT_TRANSITIONS else cfg.get("cut_transition", "off")
         req["stream"] = True
         # guard-side sampling default (config default_sampling, off when empty): fills a
         # request that sets none of the sampling keys; explicit client settings win
@@ -259,21 +264,25 @@ class Turn:
                 outcome, req, reasoning, held = yield from self._finish_after_cut(req, reasoning)
                 if outcome == "done":
                     return
-            # content loop (from the chat attempt or the continuation); `req` is the
-            # request that actually looped, so a retry keeps its thinking mode
+            # content loop or empty answer (from the chat attempt or the continuation);
+            # `req` is the request that actually failed, so a retry keeps its thinking mode
+            empty = outcome == "empty"
+            trigger = "empty" if empty else "loop"
             self.attempts += 1
             if self.attempts == 1 and self.cfg["max_retries"] >= 1:
-                self.interventions.append({"mode": "A", "action": "nudge", "discarded_chars": len(held)})
-                nudge = self.cfg["nudge_text"] if self.has_tools else self.cfg["nudge_text_no_tools"]
+                self.interventions.append({"mode": "A", "trigger": trigger, "action": "nudge",
+                                           "discarded_chars": len(held)})
+                key = "empty_nudge_text" if empty else "nudge_text"
+                nudge = self.cfg[key] if self.has_tools else self.cfg[key + "_no_tools"]
                 req = self._with_limit(_with_system(req, nudge))
                 continue
             if self.attempts == 2 and self.cfg["max_retries"] >= 2 and self.has_tools and self.engine_ok():
-                self.interventions.append({"mode": "A", "action": "forced_dsml"})
+                self.interventions.append({"mode": "A", "trigger": trigger, "action": "forced_dsml"})
                 ok = yield from self._forced_dsml(req, reasoning)
                 if ok:
                     return
-            self.interventions.append({"mode": "A", "action": "abort"})
-            yield "content", R3_MESSAGE
+            self.interventions.append({"mode": "A", "trigger": trigger, "action": "abort"})
+            yield "content", R3_EMPTY if empty else R3_MESSAGE
             self.finish = "stop"
             yield "finish", "stop"
             return
@@ -281,13 +290,15 @@ class Turn:
     def _chat_attempt(self, req):
         """Stream one chat request. Returns (outcome, reasoning, unreleased_content).
         Outcomes: done | budget | circular | loop | leak_open (the turn ended inside
-        thinking that leaked through a quoted think tag; the caller continues it)."""
+        thinking that leaked through a quoted think tag; the caller continues it) |
+        empty (a natural stop with no text and no tool call: nothing to give the client)."""
         cfg = self.cfg
         det = detect.ContentLoopDetector(cfg)
         back = detect.RepetitionBackstop(cfg)
         budget = self._budget_for(req)
         st = {"reasoning": "", "next_circ": 2000}
         held, released = "", 0
+        got_calls = False
         lag = cfg["content_holdback_chars"]
         # think-tag leak recovery: None = undecided at a reasoning->content transition,
         # True = content is leaked thinking (routed back to reasoning), False = content
@@ -403,6 +414,7 @@ class Turn:
                     yield "content", held[released:]
                     released = len(held)
                 self.tool_args_chars += sum(len((c.get("function") or {}).get("arguments") or "") for c in tc)
+                got_calls = True
                 yield "tool_calls", tc
             fr = ch.get("finish_reason")
             if fr:
@@ -418,6 +430,12 @@ class Turn:
                     return "leak_open", st["reasoning"], ""
                 if pend:
                     held += pend
+                if fr == "stop" and not got_calls and not held.strip() and cfg["empty_answer_retry"]:
+                    for kind2, ev2 in self.current:  # trailing usage chunk
+                        if kind2 == "data":
+                            self._receipt(ev2, "chat")
+                    self._close()
+                    return "empty", st["reasoning"], ""
                 if released < len(held):
                     yield "content", held[released:]
                 self.finish = fr
@@ -506,6 +524,8 @@ class Turn:
                 self.interventions.append({"mode": "tools", "action": "dropped_block",
                                            "chars": len(text) - at, "finish": finish})
             content = text[:at]
+        if allow_content and not calls and not content.strip() and finish in (None, "stop") and cfg["empty_answer_retry"]:
+            return "empty", text, finish or "stop", ""
         if allow_content and len(content) > released:
             yield "content", content[released:]
         if calls:
@@ -532,7 +552,13 @@ class Turn:
     def _finish_after_cut(self, req, reasoning):
         """Mode B: close the reasoning and let the model answer.
         Returns (outcome, request_used, reasoning, unreleased_content)."""
-        ids, chat_len = self._continuation_ids(req, reasoning, "\n\n" + END_THINK)
+        markup = "\n\n" + END_THINK
+        mode = self.cut_transition
+        if mode == "always" or (mode == "no_tools" and not self.has_tools):
+            # the guard's own sentence, at the end of the thinking (not streamed to the client)
+            markup = "\n\n" + self.cfg["cut_transition_text"] + markup
+            self.interventions[-1]["transition"] = True
+        ids, chat_len = self._continuation_ids(req, reasoning, markup)
         if ids is not None:
             self.interventions[-1]["path"] = "continuation"
             outcome, text, finish, held = yield from self._timed(
@@ -548,8 +574,8 @@ class Turn:
                     det["cached_tokens"] = min(det["cached_tokens"], chat_len)
                     u["prompt_tokens_details"] = det
                 self.usage = u
-            if outcome == "loop":
-                return "loop", req, reasoning, held
+            if outcome in ("loop", "empty"):
+                return outcome, req, reasoning, held
             self.finish = finish
             yield "finish", finish
             return "done", req, reasoning, ""
@@ -560,7 +586,7 @@ class Turn:
         outcome, r2, held = yield from self._timed("chat", self._chat_attempt(nreq))
         if outcome == "done":
             return "done", nreq, r2, ""
-        return "loop", nreq, r2, held
+        return ("empty" if outcome == "empty" else "loop"), nreq, r2, held
 
     def _forced_dsml(self, req, reasoning):
         """Mode A, step 2: open a tool-call block and let the model fill it in."""

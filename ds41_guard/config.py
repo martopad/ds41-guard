@@ -22,6 +22,10 @@ DEFAULTS = {
     "streak_window": 3,
     "streak_capped": 2,
     "streak_cap_fraction": 0.95,
+    # ... and at most this multiple of the cap: a budget cut lands at 1.000-1.001x the
+    # cap (2,018 logged turns), so a longer reasoning was cut under a LARGER budget
+    # (e.g. history from max effort in a medium turn) and does not count as capped
+    "streak_cap_upper": 1.10,
     "streak_probe_after": 3,
     # Mode B early trigger: circular reasoning (unique-line ratio over recent lines)
     "reasoning_loop_lines": 40,
@@ -49,6 +53,22 @@ DEFAULTS = {
     # requests without tools (or tool_choice "none"): no tool-call ladder
     "nudge_text_no_tools": ("Stop repeating yourself. Give your complete answer now, "
                             "concisely, without restating earlier text."),
+    # Empty answer (2 of 2,974 logged turns, both agent turns at max effort: the thinking
+    # announced the next step, e.g. "Let's run.", then the turn stopped with no text and
+    # no tool call). Retried through the same ladder as a content loop, with these notes.
+    "empty_answer_retry": True,
+    "empty_nudge_text": ("Note from the serving layer: your previous attempt at this reply ended "
+                         "without a tool call or an answer. Continue now: if a tool call is the next "
+                         "step, make it, using the tool-call format; otherwise give your answer."),
+    "empty_nudge_text_no_tools": ("Note from the serving layer: your previous attempt at this reply "
+                                  "ended without an answer. Give your complete answer now."),
+    # Mode B cut: optional sentence appended to the cut thinking before it is closed, so
+    # the model answers instead of thinking on in the answer (GPQA 2026-11-26: 4 of 24
+    # cuts at 4096 kept reasoning as visible content, 87K-226K chars). off | no_tools |
+    # always; a request may override it with a top-level "cut_transition" field.
+    "cut_transition": "off",
+    "cut_transition_text": ("Considering the limited time, I have to give the answer now, "
+                            "based on the thinking so far."),
     # the engine's cap when a request sets neither max_completion_tokens nor max_tokens
     # (strix-deepseek41-serve default_max_tokens = 1024; no --default-max-tokens flag set)
     "default_max_tokens": 1024,

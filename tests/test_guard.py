@@ -516,10 +516,11 @@ class TestPolicy(unittest.TestCase):
         self.assertTrue(firsts and firsts[0] < len(ev) - 2)  # released before the finish
 
     def test_thinking_budget_field(self):
-        t, ev, up = run(dict(BODY, thinking_budget=100), [[chat_ev(finish="stop")]])
+        done = [chat_ev({"content": "Done."}), chat_ev(finish="stop")]
+        t, ev, up = run(dict(BODY, thinking_budget=100), [done])
         self.assertNotIn("thinking_budget", up.calls[0][1])
         self.assertEqual(t.budget, 100)
-        t, ev, up = run(dict(BODY, thinking_budget=True), [[chat_ev(finish="stop")]])
+        t, ev, up = run(dict(BODY, thinking_budget=True), [list(done)])
         self.assertEqual(t.budget, CFG["budget_default"])  # a bool is not a budget
 
     def test_max_tokens_precedence(self):
@@ -797,3 +798,94 @@ class TestSeedAndFields(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGuard044(unittest.TestCase):
+    """0.4.4 (2026-11-26): empty-answer recovery, streak bound, cut transition."""
+    THINK = chars("Let me verify with the real code by calling parse on a sample. Let's run.", "reasoning_content")
+
+    def test_empty_answer_nudges_then_recovers(self):
+        t, ev, up = run(THINK_LOW, [self.THINK + [chat_ev(finish="stop"), usage_ev(100, 30)],
+                                    [chat_ev({"tool_calls": [TOOL_CALL]}), chat_ev(finish="tool_calls")]])
+        self.assertEqual([(i["mode"], i.get("trigger"), i["action"]) for i in t.interventions],
+                         [("A", "empty", "nudge")])
+        nudge = up.calls[1][1]["messages"][-1]
+        self.assertEqual((nudge["role"], nudge["content"]), ("system", CFG["empty_nudge_text"]))
+        self.assertEqual(ev[-1], ("finish", "tool_calls"))
+        self.assertNotIn(("finish", "stop"), ev)  # the empty stop never reaches the client
+        self.assertEqual(t.attempt_log[0]["outcome"], "empty")
+
+    def test_empty_twice_then_forced_dsml(self):
+        t, ev, up = run(THINK_LOW, [self.THINK + [chat_ev(finish="stop")], [chat_ev(finish="stop")],
+                                    [comp_ev(FORCED), comp_ev(finish="stop")]])
+        self.assertEqual(actions(t), ["nudge", "forced_dsml"])
+        self.assertTrue(all(i.get("trigger") == "empty" for i in t.interventions))
+        self.assertEqual(ev[-1], ("finish", "tool_calls"))
+
+    def test_empty_without_tools_ends_with_a_clear_note(self):
+        body = dict(THINK_LOW, tools=None)
+        t, ev, up = run(body, [[chat_ev(finish="stop")], [chat_ev(finish="stop")]])
+        self.assertEqual(actions(t), ["nudge", "abort"])
+        self.assertEqual(up.calls[1][1]["messages"][-1]["content"], CFG["empty_nudge_text_no_tools"])
+        self.assertIn(("content", policy.R3_EMPTY), ev)
+        self.assertEqual(ev[-1], ("finish", "stop"))
+
+    def test_empty_continuation_after_a_cut_is_retried(self):
+        t, ev, up = run(THINK_LOW, [chars(SPIRAL, "reasoning_content", 40) + [chat_ev(finish="length")],
+                                    [comp_ev("\n"), comp_ev(finish="stop")],
+                                    [chat_ev({"content": "Answer."}), chat_ev(finish="stop")]])
+        self.assertEqual(actions(t), ["continuation", "nudge"])
+        self.assertEqual(t.interventions[1]["trigger"], "empty")
+        self.assertIn(("content", "Answer."), ev)
+
+    def test_empty_answer_retry_can_be_turned_off(self):
+        cfg = dict(CFG, empty_answer_retry=False)
+        t, ev, up = run(THINK_LOW, [self.THINK + [chat_ev(finish="stop")]], cfg=cfg)
+        self.assertEqual(t.interventions, [])
+        self.assertEqual(ev[-1], ("finish", "stop"))
+
+    def test_answers_and_tool_calls_are_not_empty(self):
+        for script in ([chat_ev({"content": "Answer."}), chat_ev(finish="stop")],
+                       [chat_ev({"tool_calls": [TOOL_CALL]}), chat_ev(finish="stop")]):
+            t, ev, up = run(THINK_LOW, [self.THINK + script])
+            self.assertEqual(t.interventions, [])
+            self.assertEqual(len(up.calls), 1)
+
+    def test_streak_ignores_reasoning_cut_under_a_larger_budget(self):
+        hist = TestPolicy._history.__get__(TestPolicy())
+        low = int(CFG["budget_by_effort"]["low"] * CFG["chars_per_token"])
+        big = int(CFG["budget_by_effort"]["max"] * CFG["chars_per_token"])  # cut at 8192
+        t, ev, up = run(dict(THINK_LOW, messages=hist([big, big, big])),
+                        [[chat_ev({"content": "Answer."}), chat_ev(finish="stop")]])
+        self.assertEqual(t.interventions, [])
+        self.assertTrue(up.calls[0][1]["chat_template_kwargs"]["enable_thinking"])
+        # turns cut at the current budget still count (the cut lands at 1.000-1.001x)
+        t, ev, up = run(dict(THINK_LOW, messages=hist([800, low + 3, low + 1])),
+                        [[chat_ev({"content": "Answer."}), chat_ev(finish="stop")]])
+        self.assertEqual(t.interventions[0]["trigger"], "streak")
+
+    def _cut(self, body, cfg=None):
+        return run(body, [chars(SPIRAL, "reasoning_content", 40) + [chat_ev(finish="length")],
+                          [comp_ev("Answer: B"), comp_ev(finish="stop")]], cfg=cfg)
+
+    def test_cut_transition_off_by_default(self):
+        t, ev, up = self._cut(THINK_LOW)
+        reasoning = "".join(v for k, v in ev if k == "reasoning")
+        self.assertEqual(up.calls[1][1]["prompt"], CHAT_IDS + text_ids(reasoning + "\n\n" + END_THINK))
+        self.assertNotIn("transition", t.interventions[0])
+
+    def test_cut_transition_request_field(self):
+        t, ev, up = self._cut(dict(THINK_LOW, cut_transition="always"))
+        reasoning = "".join(v for k, v in ev if k == "reasoning")
+        want = reasoning + "\n\n" + CFG["cut_transition_text"] + "\n\n" + END_THINK
+        self.assertEqual(up.calls[1][1]["prompt"], CHAT_IDS + text_ids(want))
+        self.assertTrue(t.interventions[0]["transition"])
+        self.assertNotIn("cut_transition", up.calls[0][1])  # never forwarded to the engine
+        self.assertNotIn(CFG["cut_transition_text"], reasoning + "".join(v for k, v in ev if k == "content"))
+
+    def test_cut_transition_no_tools_mode(self):
+        cfg = dict(CFG, cut_transition="no_tools")
+        t, ev, up = self._cut(THINK_LOW, cfg=cfg)  # a tool request: no transition
+        self.assertNotIn("transition", t.interventions[0])
+        t, ev, up = self._cut(dict(THINK_LOW, tools=None), cfg=cfg)
+        self.assertTrue(t.interventions[0]["transition"])

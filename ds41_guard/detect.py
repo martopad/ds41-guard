@@ -285,7 +285,12 @@ def reasoning_streak(messages, cap_chars, cfg):
     in the thinking-off fallback anyway. Returns {"capped": n, "of": m} when at least
     `streak_capped` of the last `streak_window` assistant turns WITH reasoning reached
     the cap, unless `streak_probe_after` reasoning-less turns already follow (then one
-    turn may think again, as a probe). Else None."""
+    turn may think again, as a probe). Else None.
+
+    "Reached the cap" means a reasoning length between streak_cap_fraction and
+    streak_cap_upper times `cap_chars`: a turn cut under a larger budget (longer
+    reasoning) is not capped under the current one (2026-11-26 replay: max-effort
+    history in a 4096-budget turn tripped the old one-sided check in 4 of 12 turns)."""
     lens, trailing_off = [], 0
     for m in messages:
         if m.get("role") != "assistant":
@@ -299,7 +304,8 @@ def reasoning_streak(messages, cap_chars, cfg):
     if trailing_off >= cfg["streak_probe_after"]:
         return None
     recent = lens[-cfg["streak_window"]:]
-    capped = sum(1 for n in recent if n >= cfg["streak_cap_fraction"] * cap_chars)
+    lo, hi = cfg["streak_cap_fraction"] * cap_chars, cfg["streak_cap_upper"] * cap_chars
+    capped = sum(1 for n in recent if lo <= n <= hi)
     if capped >= cfg["streak_capped"]:
         return {"capped": capped, "of": len(recent)}
     return None

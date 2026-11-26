@@ -81,10 +81,17 @@ port per model that uses the macro.
      `length`.
    - While a continuation holds text back, the guard sends its own SSE keepalive
      every 10 s (`guard_keepalive_s`), so a client that hung up is noticed.
-4. **Annotation.** Every response carries a `ds41_guard` field listing its
+4. **Empty answers** (0.4.4). A turn that stops naturally with no text and no
+   tool call (seen twice in 2,974 logged turns: the thinking announced the next
+   step, "Let's run.", and then the turn ended) never reaches the client as an
+   empty answer. It goes through the mode A ladder with its own notes: a nudge
+   retry, then a forced tool call (if the request has tools), then a clean stop
+   with a note (`mode A`, `trigger: empty`). The same applies when a continuation
+   after a budget cut comes back empty.
+5. **Annotation.** Every response carries a `ds41_guard` field listing its
    interventions, and the engine's full `strix` receipt. After a continuation,
    `usage` reports the client's prompt and everything generated.
-5. **Logs** go to `~/ds41-guard/logs`:
+6. **Logs** go to `~/ds41-guard/logs`:
    - `turns-YYYYMMDD.jsonl`: per-turn metadata, including prefill and decode
      receipts, the guard `version`, a request `fingerprint` (the same fingerprint
      twice = a client retry), and `attempts[]`. That is one entry per engine call,
@@ -103,6 +110,9 @@ knobs:
 |---|---|---|
 | `budget_by_effort` | low 1536, medium 4096, high 6144, xhigh/max 8192 | Estimated tokens, at 3.5 chars/token |
 | `thinking_budget` (request field) | – | Per-request override; removed before forwarding |
+| `streak_cap_fraction` / `streak_cap_upper` | 0.95 / 1.10 | A history turn counts as capped when its reasoning is 0.95–1.10× the current cap. A cut lands at 1.000–1.001×, so longer reasoning was cut under a larger budget and doesn't trip the streak breaker (0.4.4) |
+| `empty_answer_retry` | true | The empty-answer ladder above; notes in `empty_nudge_text` / `empty_nudge_text_no_tools` |
+| `cut_transition` / `cut_transition_text` | `off` / "Considering the limited time, I have to give the answer now, based on the thinking so far." | `no_tools` or `always` appends the sentence to the cut thinking before `</think>` (not streamed to the client). A request field `cut_transition` overrides it per request; removed before forwarding (0.4.4) |
 | `content_modal_count` / `content_short_run` | 8 / 16 (the run must also be < 50% unique) | Mode A thresholds; a hit must repeat on two consecutive checks |
 | `backstop_ratio` / `backstop_window_chars` | 0.08 / 4000 | Shape-independent loop backstop |
 | `reasoning_loop_unique_ratio` | 0.5 over 40 prose lines | Mode B early trigger |
