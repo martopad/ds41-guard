@@ -148,10 +148,19 @@ class ServerCase(unittest.TestCase):
                 out.append(p if p == "[DONE]" else json.loads(p))
         return out
 
-    def turns(self):
-        f = [n for n in os.listdir(self.tmp.name) if n.startswith("turns-")]
-        with open(os.path.join(self.tmp.name, f[0])) as fh:
-            return [json.loads(l) for l in fh]
+    def turns(self, n=1, wait_s=5.0):
+        # The server writes the turn record after the response ends, so the client can
+        # get here first: wait for at least n complete records.
+        deadline = time.time() + wait_s
+        while True:
+            f = [x for x in os.listdir(self.tmp.name) if x.startswith("turns-")]
+            rows = []
+            if f:
+                with open(os.path.join(self.tmp.name, f[0])) as fh:
+                    rows = [json.loads(l) for l in fh if l.endswith("\n")]
+            if len(rows) >= n or time.time() > deadline:
+                return rows
+            time.sleep(0.02)
 
 
 class TestStreaming(ServerCase):
