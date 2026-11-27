@@ -13,7 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from ds41_guard import config, detect, dsml, policy  # noqa: E402
-from ds41_guard.prompt import CALLS_OPEN, DSML, END_THINK, escape_think_tags, thinking_settings  # noqa: E402
+from ds41_guard.prompt import CALLS_OPEN, DSML, END_THINK, chat_body_for_tokenize, escape_think_tags, thinking_settings  # noqa: E402
 from ds41_guard.upstream import UpstreamError  # noqa: E402
 
 REPRO = os.path.join(os.path.dirname(ROOT), "loop-repro")
@@ -744,6 +744,13 @@ class TestSampling(unittest.TestCase):
         t, ev, up = run(explicit, [[chat_ev({"content": "ok"}), chat_ev(finish="stop")]], cfg=cfg)
         self.assertEqual(up.calls[0][1]["temperature"], 0)
         self.assertNotIn("top_p", up.calls[0][1])
+
+    def test_tokenize_body_drops_every_sampling_key(self):
+        # 0.4.5: /tokenize sees the chat request without generation fields; min_p was missing
+        body = dict(BODY, **{k: 1 for k in policy.SAMPLING_KEYS})
+        tok = chat_body_for_tokenize(body)
+        self.assertFalse([k for k in policy.SAMPLING_KEYS if k in tok])
+        self.assertEqual(tok["messages"], BODY["messages"])
 
     def test_greedy_request_continues_greedy(self):
         t, ev, up = run(THINK_LOW, [chars(SPIRAL, "reasoning_content", 40) + [chat_ev(finish="length")],

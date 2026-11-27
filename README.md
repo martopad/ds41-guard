@@ -1,9 +1,12 @@
 # ds41-guard: loop guard for DeepSeek-V4.1-Flash on the m5 pair
 
-The strix DS41 engine runs greedy-only, with no thinking budget and no
-repetition penalties. The DS41 adapter never enables the serve layer's
-frameworks for either. Under opencode the model gets stuck in three ways, and
-this guard detects and recovers each one:
+The strix DS41 engine has no thinking budget and no repetition penalties: the
+DS41 adapter never enables the serve layer's frameworks for either. Since
+engine pin db589bf6 it samples when a request sets `temperature`, and decodes
+greedy otherwise. The guard gives every request that sets no sampling of its
+own DeepSeek's recommended temperature 1.0 / top_p 1.0 (`default_sampling`,
+set in the host's `host_vars` file; see Configuration). Under opencode the model
+gets stuck in three ways, and this guard detects and recovers each one:
 
 | Mode | What it looks like | Guard response |
 |---|---|---|
@@ -11,7 +14,7 @@ this guard detects and recovers each one:
 | **B: runaway thinking** | A verification spiral or circular reasoning that never closes `</think>` | Reasoning budget per effort tier, plus a circular-reasoning detector. On trigger, cut, append `</think>`, and let the model answer (two-phase continuation). |
 | **C: repeated tool turns** | The same tool calls with the same results, in consecutive turns | Pre-flight history check. A system note tells the model to use what it has. |
 | **Think-tag leak** | DS41 quotes `</think>` while thinking (e.g. reading code or templates that contain it). The engine ends the thinking at that text, and the rest of the thinking appears as the visible answer | Detected at the reasoning→content switch: the content continues the broken-off quote. The leaked text is routed back to reasoning, with quoted tags written as `</ think>` so they never become real end-of-thinking tokens. At the model's own close (a sentence end, then a new block), the rest is the answer. The thinking budget applies throughout. If the turn ends still inside thinking, it continues like a budget cut. |
-| **Cross-turn thinking runaway** | Once a few turns think to the budget cap, each later turn rereads those capped blocks (opencode sends reasoning back) and thinks to the cap again; every such turn ends in the thinking-off fallback anyway | If 2 of the last 3 thinking turns in the history hit the cap, this turn runs thinking-off right away. That is the same request the fallback would send, so the answer is identical under greedy decoding, and no new capped block enters history. After 3 thinking-off turns in a row, one turn may think again (a probe). |
+| **Cross-turn thinking runaway** | Once a few turns think to the budget cap, each later turn rereads those capped blocks (opencode sends reasoning back) and thinks to the cap again; every such turn ends in the thinking-off fallback anyway | If 2 of the last 3 thinking turns in the history hit the cap, this turn runs thinking-off right away. That is the same request the fallback would send, with the same seed, so the answer is the one the fallback would give, and no new capped block enters history. After 3 thinking-off turns in a row, one turn may think again (a probe). |
 | **Any shape** | A loop the phrase detector can't see: long repeated sentences, unpunctuated runs, repeated table rows or code | Compression backstop on all output (zlib ratio < 0.08 over 4,000 chars, twice), then the mode-A ladder. |
 
 Evidence and design notes: `loop-repro/guard-exp/README.md` (feasibility
@@ -43,8 +46,12 @@ port per model that uses the macro.
 
 ## How it works
 
-1. **Normal path.** The request goes to the engine's chat endpoint unchanged
-   and the response streams back.
+1. **Normal path.** The request goes to the engine's chat endpoint and the
+   response streams back. The guard changes the request in only these ways:
+   - it removes its own fields (`thinking_budget`, `cut_transition`);
+   - it applies `default_sampling` and the seed policy (see Configuration);
+   - it always streams from the engine and asks for usage. The usage chunk
+     reaches the client only if the client asked for it.
    - Reasoning streams immediately.
    - Content is held back by about 800 characters and released only at line
      breaks, so a loop can be cut before it reaches opencode.
@@ -68,9 +75,11 @@ port per model that uses the macro.
 3. **Errors.** Once the engine has accepted a request, every later failure ends
    the turn cleanly with `finish_reason: stop` and a short note. That covers an
    HTTP error from a continuation, an error event in the stream, and a stream
-   that ends without a finish. Under greedy decoding, a dropped stream or an
-   HTTP error would make the client retry the same request and repeat the same
-   failure. Errors before the engine accepts the request are forwarded as-is.
+   that ends without a finish. A dropped stream or an HTTP error would make the
+   client retry the whole request from scratch. Under greedy decoding (a request
+   with no temperature, or `default_sampling` left empty), the retry would repeat
+   the same failure. Errors before the engine accepts the request are forwarded
+   as-is.
    - An engine-side read error (connection reset, timeout, broken chunking) counts
      as an engine error, not a client disconnect. Before 0.4.0 the client stream
      was left without a finish, and opencode retries those.
@@ -97,6 +106,8 @@ port per model that uses the macro.
      twice = a client retry), and `attempts[]`. That is one entry per engine call,
      with wall, `ttft_s` (≈ queue + prefill), chars and estimated tokens, so cut
      attempts are timed too.
+   - Each turn record also has `sampling`: the sampling the engine received,
+     after `default_sampling` and the seed policy.
    - `captures/`: gzip request and response for every turn with an
      intervention. Retention is 14 days or 2 GB.
 
@@ -120,6 +131,8 @@ knobs:
 | `repeat_escalate_after` | 2 | After that many more repeats past the note, the turn runs with `tool_choice: "none"` and a final-answer note |
 | `guard_keepalive_s` | 10 | Guard-side keepalive while a continuation holds text |
 | `default_max_tokens` | 1024 | The engine's own default when a request sets no limit |
+| `default_sampling` | `{}` (deployed: `{"temperature": 1.0, "top_p": 1.0}`) | Sampling for a request that sets none of `temperature`, `top_p`, `top_k`, `min_p`, `seed`. Explicit client settings win, and a request that sets any one of them gets no defaults; for example, a request with only `top_p` stays greedy. Empty means greedy, the engine's own default. Continuations sample like the request they continue (0.4.1) |
+| `retry_window_s` | 600 | Seed policy: a sampled request without a `seed` gets seed = how often the same request (by `fingerprint`) arrived within this window. That is 0 the first time, so turns are reproducible; a client's retry of a failed turn draws differently (0.4.3) |
 
 ## Tests
 

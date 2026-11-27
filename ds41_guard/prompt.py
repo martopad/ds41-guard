@@ -64,7 +64,7 @@ def thinking_settings(body):
 def chat_body_for_tokenize(req):
     """The chat request as /tokenize should see it (generation fields removed)."""
     drop = {"stream", "stream_options", "max_tokens", "max_completion_tokens", "n", "stop",
-            "temperature", "top_p", "top_k", "seed", "logprobs", "top_logprobs"}
+            "temperature", "top_p", "top_k", "min_p", "seed", "logprobs", "top_logprobs"}
     return {k: v for k, v in req.items() if k not in drop}
 
 

@@ -254,8 +254,8 @@ class Handler(BaseHTTPRequestHandler):
 
         def graceful_stop(detail):
             """End the turn cleanly once the engine has accepted the request. An HTTP
-            error or a dropped stream makes the client retry the same request, and
-            under greedy decoding that repeats the same failure."""
+            error or a dropped stream makes the client retry the whole request from
+            scratch, and under greedy decoding that repeats the same failure."""
             nonlocal started
             turn.interventions.append({"mode": "error", "action": "graceful_stop", "error": detail[:300]})
             turn.finish = "stop"
