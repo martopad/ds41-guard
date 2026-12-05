@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import re
 import sys
 import threading
 import time
@@ -118,6 +119,33 @@ class RepeatCounter:
             return n
 
 
+# A think tag in the released answer: raw, defused with a space ("</ think>") or with the harness
+# plugin's zero-width space. The guard reroutes leaked thinking, so one in the answer is a leak that got
+# through (or a legitimate quote); logged for a hand audit, never acted on (0.4.9).
+_THINK_TAG = re.compile(r"<[\s\u200b]*/?[\s\u200b]*think[\s\u200b]*>")
+_CODE_SPAN = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")  # an inline code span: a backtick run closed by a run of the same length
+
+
+def think_tags_in(text):
+    """(count, count outside code, first position) of think tags in `text`. A tag inside an inline code span
+    (`x`, ``x``) or a ``` fence counts as inside code (a quote)."""
+    n = out = 0
+    first = None
+    fence = False
+    pos = 0
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        spans = [(c.start(), c.end()) for c in _CODE_SPAN.finditer(line)]
+        for m in _THINK_TAG.finditer(line):
+            n += 1
+            first = pos + m.start() if first is None else first
+            if not fence and not any(a <= m.start() < b for a, b in spans):
+                out += 1
+        pos += len(line) + 1
+    return n, out, first
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "ds41-guard/" + __version__
@@ -225,6 +253,9 @@ class Handler(BaseHTTPRequestHandler):
         finished = False
         status = 200
         error = None
+        # client-visible silence (0.4.9): the time to the first event, and the longest gap between events with the
+        # kind of event before it; the engine streams nothing while it writes a tool call
+        tick = {"t": time.monotonic(), "kind": "start", "first": None, "gap": 0.0, "after": None}
 
         def chunk_obj(delta, finish=None, extra=None):
             o = {"id": turn.meta["id"] or "chatcmpl-ds41guard", "object": "chat.completion.chunk",
@@ -274,6 +305,12 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             for kind, val in gen:
+                now = time.monotonic()
+                if tick["first"] is None:
+                    tick["first"] = now - tick["t"]
+                elif now - tick["t"] > tick["gap"]:
+                    tick["gap"], tick["after"] = now - tick["t"], tick["kind"]
+                tick["t"], tick["kind"] = now, kind
                 if stream and not started:
                     self._start_chunked(200, "text/event-stream", [("Cache-Control", "no-cache")])
                     self._chunk(chunk_obj({"role": "assistant", "content": ""}))
@@ -329,6 +366,10 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 error = error or "client disconnected"
 
+        n_tags, n_out, first_tag = think_tags_in("".join(content))
+        if n_tags:
+            turn.interventions.append({"mode": "watch", "action": "tag_in_answer", "count": n_tags,
+                                       "outside_code": n_out, "first_at": first_tag, "content_chars": sum(map(len, content))})
         record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "id": turn.meta["id"],
                   "version": __version__, "fingerprint": fp, "attempts": turn.attempt_log,
                   "model": turn.meta["model"], "stream": stream, "thinking": turn.thinking,
@@ -337,6 +378,8 @@ class Handler(BaseHTTPRequestHandler):
                   "interventions": turn.interventions, "receipts": turn.receipts, "usage": turn.usage,
                   "reasoning_chars": sum(map(len, reasoning)), "content_chars": sum(map(len, content)),
                   "tool_calls": len(calls), "wall_s": round(time.time() - t0, 2),
+                  "first_event_s": round(tick["first"], 2) if tick["first"] is not None else None,
+                  "max_gap_s": round(tick["gap"], 2), "max_gap_after": tick["after"],
                   "sampling": sampling_params(turn.req), "tool_args_chars": turn.tool_args_chars,
                   "status": status, "error": error, "engine_check": srv.engine.ok}
         try:

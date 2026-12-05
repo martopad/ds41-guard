@@ -245,6 +245,7 @@ def repeated_tool_turns(messages, cfg):
 # incl. live 0.3.0 runs after the "("/"?" fix: 42 leaks, 0 false.
 _LEAD_TAG = re.compile(r"^\s*(?:§\d+§\s*)?")
 _PARTIAL_TAG = re.compile(r"^\s*§\d*$")
+_TAGLIKE = re.compile(r"<\/?[A-Za-z_]")  # "<tool_call>", not an answer that opens with "<<Title>>"
 
 
 def continues_quote(reasoning, text):
@@ -260,7 +261,14 @@ def continues_quote(reasoning, text):
     # weaker openers count only if the thinking broke off mid-sentence. "(" and "?"
     # added 2026-11-24 after two misses in live use: `...text after </think> (per
     # docstring)` and `...does it include </think>? In policy.py...`
-    if (h[0].islower() or h[0] in ".:=(?!") and reasoning.rstrip()[-1:] not in ".!?":
+    # "<" added 2026-11-29 (0.4.10): a title call quoted the four tags; the split came at the quoted
+    # `</think>` and the rest of the thinking, starting `<tool_call> </tool_call>.`, went out as the answer
+    if (h[0].islower() or h[0] in ".:=(?!" or _TAGLIKE.match(h)) and reasoning.rstrip()[-1:] not in ".!?":
+        return True
+    # a quoted format example, "<think>reasoning.</think>Text": the split came at the example's close, a
+    # `<think>` is still open in the thinking just before it, and the text follows with no break
+    # (live 2026-11-29: 11,118 characters of thinking went out as the answer)
+    if _quoted_opener_open(reasoning) and not text[:1].isspace() and not text.startswith("§"):
         return True
     return False
 
@@ -275,7 +283,25 @@ def closes_thinking(before, after):
         return False  # no sentence end, or an ellipsis ("ends with `...</think>`")
     if not after:
         return None
-    return after[0] in " \t\r\n§#*|-" or after[0].isupper() or after[0].isdigit()
+    if after[0] in " \t\r\n§#*|-":
+        return True
+    if after[0].isupper() or after[0].isdigit():
+        # a capital right after the tag, no break: a real close can look like that, but so does a
+        # quoted format example ("<think>reasoning.</think>Text") whose `<think>` is still open
+        # in the thinking just before it. Seen live 2026-11-29 (a leak classified closed at an
+        # example, the rest of the thinking went out as the answer).
+        return not _quoted_opener_open(before)
+    return False
+
+
+def _quoted_opener_open(before, window=400):
+    """A quoted `<think>` in the last `window` characters of `before` with no closing
+    tag (real or defused) after it."""
+    # the harness plugin shows the model control strings with a zero-width space after the first
+    # character, and the model copies that form into its thinking: look through it
+    tail = before[-window:].replace("\u200b", "")
+    i = tail.rfind("<think>")
+    return i != -1 and tail.rfind("</think>") < i and tail.rfind("</ think>") < i
 
 
 def reasoning_streak(messages, cap_chars, cfg):
