@@ -39,7 +39,9 @@ def thinking_settings(body):
 
     Mirrors render_chat_prompt(): each key is read from chat_template_kwargs first,
     then from the request body; enable_thinking counts only as a bool (the serve's
-    default_thinking is false); reasoning_effort counts only as a string, with
+    default_thinking is false: the launchers pass --default-thinking off, which
+    engines from 9aab39ac need, as their default is on); reasoning_effort counts
+    only as a string, with
     "minimal" -> "low" and "none" -> thinking off. An integer effort is ignored.
     """
     kw = body.get("chat_template_kwargs")

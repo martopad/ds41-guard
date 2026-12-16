@@ -70,7 +70,8 @@ DEFAULTS = {
     "cut_transition_text": ("Considering the limited time, I have to give the answer now, "
                             "based on the thinking so far."),
     # the engine's cap when a request sets neither max_completion_tokens nor max_tokens
-    # (strix-deepseek41-serve default_max_tokens = 1024; no --default-max-tokens flag set)
+    # (the strix_ds41 launchers pass --default-max-tokens 1024; engines from 9aab39ac
+    # default to 16384 without the flag, so keep this equal to strix_ds41_default_max_tokens)
     "default_max_tokens": 1024,
     # Mode C: repeated identical tool turns in the incoming history
     "repeat_window_turns": 8,

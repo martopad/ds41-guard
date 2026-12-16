@@ -130,7 +130,7 @@ knobs:
 | `repeat_threshold` | 3 consecutive identical tool turns | Mode C. A run ends at a user message or a text answer |
 | `repeat_escalate_after` | 2 | After that many more repeats past the note, the turn runs with `tool_choice: "none"` and a final-answer note |
 | `guard_keepalive_s` | 10 | Guard-side keepalive while a continuation holds text |
-| `default_max_tokens` | 1024 | The engine's own default when a request sets no limit |
+| `default_max_tokens` | 1024 | The engine's default when a request sets no limit. The launchers pin it (and thinking off) with `--default-max-tokens 1024 --default-thinking off`; from engine 9aab39ac the unpinned defaults are 16384 and thinking on |
 | `default_sampling` | `{}` (deployed: `{"temperature": 1.0, "top_p": 1.0}`) | Sampling for a request that sets none of `temperature`, `top_p`, `top_k`, `min_p`, `seed`. Explicit client settings win, and a request that sets any one of them gets no defaults; for example, a request with only `top_p` stays greedy. Empty means greedy, the engine's own default. Continuations sample like the request they continue (0.4.1) |
 | `retry_window_s` | 600 | Seed policy: a sampled request without a `seed` gets seed = how often the same request (by `fingerprint`) arrived within this window. That is 0 the first time, so turns are reproducible; a client's retry of a failed turn draws differently (0.4.3) |
 
