@@ -245,6 +245,10 @@ def repeated_tool_turns(messages, cfg):
 # incl. live 0.3.0 runs after the "("/"?" fix: 42 leaks, 0 false.
 _LEAD_TAG = re.compile(r"^\s*(?:§\d+§\s*)?")
 _PARTIAL_TAG = re.compile(r"^\s*§\d*$")
+# a quote/backtick at the start of the content is a cut quote only when it CLOSES something: then punctuation,
+# brackets or quotes (if any), then a space or the end. "`egl-wayland` is installed" opens an inline-code span,
+# a normal reply start (0.4.11, see continues_quote)
+_CLOSE_RUN = re.compile(r"^[`\"'][.,;:!?)\]|`\"']*(?:\s|$)")
 _TAGLIKE = re.compile(r"<\/?[A-Za-z_]")  # "<tool_call>", not an answer that opens with "<<Title>>"
 
 
@@ -256,8 +260,16 @@ def continues_quote(reasoning, text):
     h = _LEAD_TAG.sub("", text, count=1)
     if not h or (len(h) < 8 and "</think>".startswith(h)):
         return None  # empty, or a tag split across deltas
-    if h.startswith("</think>") or h[0] in "`\"')];,":
+    if h.startswith("</think>") or h[0] in ")];,":
         return True  # a closing delimiter: the quote was cut
+    if h[0] in "`\"'":
+        # 0.4.11 (live 2026-12-19): 7 of 45 turns of one session started the reply `§N§ \`ident\` ...` and were
+        # rerouted into the thinking as "</ think>". Only a closing run counts; a code fence counts if one is open
+        if h.startswith("```"):
+            return reasoning.count("```") % 2 == 1
+        if len(h) < 3:
+            return None  # a lone quote character: wait for the next characters
+        return bool(_CLOSE_RUN.match(h))
     # weaker openers count only if the thinking broke off mid-sentence. "(" and "?"
     # added 2026-11-24 after two misses in live use: `...text after </think> (per
     # docstring)` and `...does it include </think>? In policy.py...`

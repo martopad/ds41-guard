@@ -601,6 +601,16 @@ class TestPolicy(unittest.TestCase):
         self.assertFalse(cq("Let me look.", "§5§ The answer"))
         self.assertIsNone(cq("x", "§1"))
         self.assertIsNone(cq("x", "  "))
+        # 0.4.11: a reply that opens with an inline-code span is not a cut quote (7 false reroutes, 2026-12-19)
+        for r, c in (("Let me look.", "§477§ `egl-wayland` is installed (`libnvidia`)."),
+                     ("Let me edit.", "§521§ `eglChooseConfig` returned **0**."),
+                     ("latform, const EGLExtPlatform ", "§530§ `extensions=` includes **x**"),
+                     ("Done.", '§2§ "quoted" word first')):
+            self.assertFalse(cq(r, c), c)
+        self.assertIsNone(cq("Let me look.", "§5§ `"))
+        self.assertTrue(cq("he said `after", "`, then more"))  # a closing run is still a cut quote
+        self.assertTrue(cq("```\ncode", "``` and the rest"))  # a fence closing an open block
+        self.assertFalse(cq("Let me look.", "```python\nx = 1\n```"))  # a fence opening a fresh answer
         f = os.path.join(REPRO, "guard-exp/fixtures/transitions-20261124.json")
         if os.path.exists(f):  # 212 real transitions, 22 hand-checked leaks
             T = _load(f)
