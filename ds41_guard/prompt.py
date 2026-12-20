@@ -30,6 +30,20 @@ CALLS_OPEN = "<" + DSML + " calls>"
 _SPECIAL_TEXT = re.compile(r"</?｜")
 
 
+def has_media(req):
+    """True when a chat request carries image (or other media) content parts. The engine's rendered prompt then
+    holds virtual ids for the media rows: /tokenize lists them, /v1/completions cannot take them, so a
+    token-ID continuation of such a request is impossible."""
+    for m in req.get("messages") or []:
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, list):
+            for p in content:
+                if isinstance(p, dict) and (p.get("type") in ("image_url", "image", "input_image", "video_url")
+                                            or "image_url" in p or "image" in p):
+                    return True
+    return False
+
+
 def special_text(text):
     return bool(text) and _SPECIAL_TEXT.search(text) is not None
 

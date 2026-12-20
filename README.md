@@ -61,6 +61,9 @@ port per model that uses the macro.
    chat endpoint, plus `/tokenize` of the text the guard appends (the reasoning
    so far, then `</think>` or a `<｜DSML｜ calls>` opener). There is no local
    template, so the prompt is exact by construction.
+   - A request with image parts (engine started with `--vision`) has no token-ID continuation: its image
+     rows are virtual ids that `/v1/completions` cannot take. The guard treats it like an engine that can't
+     provide the tokens and takes the fallback path (0.4.12).
    - Verified on a real 27-message opencode request: 28,575 tokens from
      `/tokenize` = 28,575 chat `prompt_tokens`.
    - An **engine self-check** runs at startup and whenever the engine's

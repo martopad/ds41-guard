@@ -17,7 +17,7 @@ import json
 import time
 
 from . import detect, dsml
-from .prompt import (CALLS_OPEN, END_THINK, ESCAPED_END_THINK, chat_body_for_tokenize, escape_think_tags,
+from .prompt import (CALLS_OPEN, END_THINK, ESCAPED_END_THINK, chat_body_for_tokenize, escape_think_tags, has_media,
                      special_text, thinking_settings)
 from .upstream import UpstreamError
 
@@ -542,6 +542,8 @@ class Turn:
         can't provide them, or the generated text quotes special-token text: re-encoding
         it would not reproduce what the model actually generated."""
         if not self.engine_ok() or special_text(generated):
+            return None, None
+        if has_media(req):  # image rows are virtual ids: /tokenize lists them, /v1/completions cannot take them
             return None, None
         try:
             chat = self.up.tokenize_chat(chat_body_for_tokenize(req))

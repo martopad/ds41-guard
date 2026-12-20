@@ -813,6 +813,19 @@ class TestSeedAndFields(unittest.TestCase):
         self.assertEqual(t.tool_args_chars, len(TOOL_CALL["function"]["arguments"]))
 
 
+class TestMediaRequests(unittest.TestCase):
+    """Image parts: the engine's chat prompt then holds virtual ids that /v1/completions cannot take."""
+
+    IMG = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+
+    def test_has_media(self):
+        from ds41_guard.prompt import has_media
+        self.assertTrue(has_media({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}, self.IMG]}]}))
+        self.assertFalse(has_media({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]}))
+        self.assertFalse(has_media({"messages": [{"role": "user", "content": "hi"}]}))
+        self.assertFalse(has_media({}))
+
+
 if __name__ == "__main__":
     unittest.main()
 
