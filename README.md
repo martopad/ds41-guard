@@ -63,7 +63,10 @@ port per model that uses the macro.
    template, so the prompt is exact by construction.
    - A request with image parts (engine started with `--vision`) has no token-ID continuation: its image
      rows are virtual ids that `/v1/completions` cannot take. The guard treats it like an engine that can't
-     provide the tokens and takes the fallback path (0.4.12).
+     provide the tokens and takes the fallback path (0.4.12): it asks again with thinking off.
+   - With thinking off the engine leaves all earlier thinking out of the prompt, the thinking just cut included. The
+     guard therefore adds the latest thinking as a closing system message, in this fallback and in a turn the
+     cross-turn breaker runs without thinking (0.4.13). Before that, the model answered as if it had never thought.
    - Verified on a real 27-message opencode request: 28,575 tokens from
      `/tokenize` = 28,575 chat `prompt_tokens`.
    - An **engine self-check** runs at startup and whenever the engine's
@@ -127,6 +130,7 @@ knobs:
 | `streak_cap_fraction` / `streak_cap_upper` | 0.95 / 1.10 | A history turn counts as capped when its reasoning is 0.95–1.10× the current cap. A cut lands at 1.000–1.001×, so longer reasoning was cut under a larger budget and doesn't trip the streak breaker (0.4.4) |
 | `empty_answer_retry` | true | The empty-answer ladder above; notes in `empty_nudge_text` / `empty_nudge_text_no_tools` |
 | `cut_transition` / `cut_transition_text` | `off` / "Considering the limited time, I have to give the answer now, based on the thinking so far." | `no_tools` or `always` appends the sentence to the cut thinking before `</think>` (not streamed to the client). A request field `cut_transition` overrides it per request; removed before forwarding (0.4.4) |
+| `cut_thoughts_text` / `off_thoughts_text` | see `config.py` | The closing message that carries the thinking when a turn is answered with thinking off: after a cut without continuation / when the cross-turn breaker turns thinking off. `""` sends none (0.4.13) |
 | `content_modal_count` / `content_short_run` | 8 / 16 (the run must also be < 50% unique) | Mode A thresholds; a hit must repeat on two consecutive checks |
 | `backstop_ratio` / `backstop_window_chars` | 0.08 / 4000 | Shape-independent loop backstop |
 | `reasoning_loop_unique_ratio` | 0.5 over 40 prose lines | Mode B early trigger |

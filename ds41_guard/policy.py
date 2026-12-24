@@ -75,6 +75,21 @@ def _with_thinking_off(req):
     return out
 
 
+def _with_thoughts(req, reasoning, text):
+    """The request plus the model's own thinking as a closing system message (`text` holds {thinking})."""
+    if not text or not reasoning.strip():
+        return req
+    return _with_system(req, text.replace("{thinking}", escape_think_tags(reasoning)))
+
+
+def _last_reasoning(req):
+    for m in reversed(req.get("messages") or []):
+        r = (m.get("reasoning_content") or m.get("reasoning")) if m.get("role") == "assistant" else None
+        if isinstance(r, str) and r.strip():
+            return r
+    return ""
+
+
 class Turn:
     def __init__(self, body, cfg, upstream, engine_ok, retry_index=0):
         self.cfg = cfg
@@ -248,7 +263,8 @@ class Turn:
             cap_chars = self._budget_for(self.req) * self.cfg["chars_per_token"]
             streak = detect.reasoning_streak(self.req.get("messages") or [], cap_chars, self.cfg)
             if streak:
-                self.req = _with_thinking_off(self.req)
+                self.req = _with_thinking_off(
+                    _with_thoughts(self.req, _last_reasoning(self.req), self.cfg["off_thoughts_text"]))
                 self.interventions.append({"mode": "B", "trigger": "streak", "action": "thinking_off", **streak})
 
         req = self.req
@@ -584,7 +600,8 @@ class Turn:
         # tokens unavailable, or the reasoning quotes special-token text: re-ask
         # with thinking off (the budget still applies if the engine thinks anyway)
         self.interventions[-1]["path"] = "nothink"
-        nreq = self._with_limit(_with_thinking_off(req))
+        # that hides all thinking, the one just cut included, so it goes along as text (0.4.13)
+        nreq = self._with_limit(_with_thinking_off(_with_thoughts(req, reasoning, self.cfg["cut_thoughts_text"])))
         outcome, r2, held = yield from self._timed("chat", self._chat_attempt(nreq))
         if outcome == "done":
             return "done", nreq, r2, ""

@@ -69,6 +69,18 @@ DEFAULTS = {
     "cut_transition": "off",
     "cut_transition_text": ("Considering the limited time, I have to give the answer now, "
                             "based on the thinking so far."),
+    # A turn answered with thinking off sees none of the model's earlier thinking: the engine then leaves all of it out of
+    # the prompt. So the latest thinking goes along as a closing system message ({thinking}); "" turns that off.
+    # cut_thoughts_text: this turn's own thinking, cut, where a token-ID continuation is impossible (image requests).
+    # off_thoughts_text: the streak breaker; that thinking is from an earlier turn and may already have been acted on.
+    "cut_thoughts_text": ("Your thinking for this step was stopped before you could act on it. This is what you had thought so "
+                          "far; it is your own work and nobody else has seen it:\n\n<unfinished_thinking>\n{thinking}\n"
+                          "</unfinished_thinking>\n\nContinue from there: take the step it was leading to now. Do not start over."),
+    "off_thoughts_text": ("You answer this step without thinking first. Your thinking of the earlier steps is not shown above, so "
+                          "here is the latest of it. It is your own work and nobody else has seen it; it may break off in the "
+                          "middle:\n\n<latest_thinking>\n{thinking}\n</latest_thinking>\n\nThe conversation above shows what you "
+                          "have done since then. Go on from there: if what this thinking was leading to is still open, do it now; "
+                          "if it is done, do not do it again."),
     # the engine's cap when a request sets neither max_completion_tokens nor max_tokens
     # (the strix_ds41 launchers pass --default-max-tokens 1024; engines from 9aab39ac
     # default to 16384 without the flag, so keep this equal to strix_ds41_default_max_tokens)

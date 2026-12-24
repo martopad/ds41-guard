@@ -830,6 +830,54 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestThoughtsAreKept(unittest.TestCase):
+    """0.4.13: with thinking off the engine drops all earlier thinking, so the guard sends the latest along as text."""
+    IMG = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    PICTURE = dict(THINK_LOW, messages=[{"role": "user", "content": [{"type": "text", "text": "look"}, IMG]}])
+    CUT = chars(SPIRAL, "reasoning_content", 40) + [chat_ev(finish="length")]
+    ANSWER = [chat_ev({"content": "Answer."}), chat_ev(finish="stop")]
+
+    def streak(self, last=""):
+        cap = CFG["budget_by_effort"]["low"] * CFG["chars_per_token"]
+        old = ("so the next step is to patch the file. " * 5000)[:int(cap)]
+        msgs = [{"role": "user", "content": "go"}]
+        for r in [old, old] + ([last] if last else []):
+            msgs += [{"role": "assistant", "content": "step", "reasoning_content": r}, {"role": "user", "content": "on"}]
+        return dict(THINK_LOW, messages=msgs)
+
+    def test_cut_with_a_picture_sends_the_cut_thinking(self):
+        body = json.loads(json.dumps(self.PICTURE))
+        t, ev, up = run(body, [self.CUT, self.ANSWER])
+        self.assertEqual(t.interventions[0]["path"], "nothink")
+        again = up.calls[1][1]
+        self.assertFalse(again["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(again["messages"][:-1], self.PICTURE["messages"])
+        self.assertEqual(again["messages"][-1]["role"], "system")
+        self.assertIn("<unfinished_thinking>\n" + SPIRAL[:60], again["messages"][-1]["content"])
+        self.assertIn(("content", "Answer."), ev)
+
+    def test_think_tags_in_the_thinking_are_defused(self):
+        t, ev, up = run(self.PICTURE, [chars("The file has </think> in it. " + SPIRAL, "reasoning_content", 40)
+                                       + [chat_ev(finish="length")], self.ANSWER])
+        self.assertNotIn("</think>", up.calls[1][1]["messages"][-1]["content"])
+
+    def test_breaker_sends_the_latest_thinking_with_its_own_text(self):
+        t, ev, up = run(self.streak("short last thought"), [self.ANSWER])
+        self.assertEqual(t.interventions[0]["trigger"], "streak")
+        note = up.calls[0][1]["messages"][-1]
+        self.assertEqual(note["role"], "system")
+        self.assertIn("<latest_thinking>\nshort last thought\n</latest_thinking>", note["content"])
+        self.assertIn("do not do it again", note["content"])
+
+    def test_an_empty_text_sends_nothing(self):
+        cfg = dict(CFG, cut_thoughts_text="", off_thoughts_text="")
+        t, ev, up = run(self.PICTURE, [self.CUT, self.ANSWER], cfg=cfg)
+        self.assertEqual(up.calls[1][1]["messages"], self.PICTURE["messages"])
+        body = self.streak()
+        t, ev, up = run(body, [self.ANSWER], cfg=cfg)
+        self.assertEqual(len(up.calls[0][1]["messages"]), len(body["messages"]))
+
+
 class TestGuard044(unittest.TestCase):
     """0.4.4 (2026-11-26): empty-answer recovery, streak bound, cut transition."""
     THINK = chars("Let me verify with the real code by calling parse on a sample. Let's run.", "reasoning_content")
